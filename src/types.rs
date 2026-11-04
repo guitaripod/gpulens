@@ -148,6 +148,9 @@ pub struct ProcMeta {
     pub comm: String,
     pub exe: Option<PathBuf>,
     pub cmdline: Vec<String>,
+    /// Command lines of the parent and grandparent, where a worker that renamed itself keeps its server's arguments.
+    #[serde(skip)]
+    pub launcher_cmdlines: Vec<Vec<String>>,
     pub uid: Option<u32>,
     pub user: Option<String>,
     pub ppid: Option<Pid>,

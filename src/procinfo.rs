@@ -24,6 +24,7 @@ const ENV_ALLOW_LIST: [&str; 8] = [
 ];
 const DELETED_SUFFIX: &[u8] = b" (deleted)";
 const CONTAINER_ID_LEN: usize = 64;
+const LAUNCHER_DEPTH: usize = 2;
 const HEX_ID_PREFIXES: [(&str, ContainerRuntime); 5] = [
     ("docker-", ContainerRuntime::Docker),
     ("libpod-", ContainerRuntime::Podman),
@@ -94,6 +95,7 @@ impl ProcReader {
             comm: read_comm(pid_dir, &stat.content),
             exe: read_exe(pid_dir),
             cmdline: read_cmdline(pid_dir),
+            launcher_cmdlines: self.launcher_cmdlines(stat.ppid),
             uid,
             user,
             ppid: Some(stat.ppid),
@@ -102,6 +104,18 @@ impl ProcReader {
             unit,
             env_hints: read_env_hints(pid_dir),
         }
+    }
+
+    /// The command lines of up to `LAUNCHER_DEPTH` ancestors, nearest first, stopping at init.
+    fn launcher_cmdlines(&self, mut pid: Pid) -> Vec<Vec<String>> {
+        let mut lines = Vec::new();
+        while lines.len() < LAUNCHER_DEPTH && pid > 1 {
+            let dir = self.root.join(pid.to_string());
+            let Some(stat) = read_stat(&dir) else { break };
+            lines.push(read_cmdline(&dir));
+            pid = stat.ppid;
+        }
+        lines
     }
 
     fn user_name(&mut self, uid: u32) -> Option<String> {
@@ -459,6 +473,37 @@ mod tests {
         assert_eq!(meta.container, None);
         assert_eq!(meta.unit, None);
         assert!(meta.env_hints.is_empty());
+        assert!(meta.launcher_cmdlines.is_empty());
+    }
+
+    #[test]
+    fn launcher_command_lines_come_from_the_nearest_ancestors_only() {
+        let root = tempfile::tempdir().unwrap();
+        let mut shim = FakeProc::new(10, "containerd-shim");
+        shim.ppid = 1;
+        let mut server = FakeProc::new(20, "vllm");
+        server.ppid = 10;
+        server.cmdline = b"vllm\0serve\0Org/Model\0--served-model-name\0chat\0".to_vec();
+        let mut worker = FakeProc::new(30, "VLLM::EngineCor");
+        worker.ppid = 20;
+        worker.cmdline = b"VLLM::EngineCore\0".to_vec();
+        let mut thread_pool = FakeProc::new(40, "pool");
+        thread_pool.ppid = 30;
+        for process in [&shim, &server, &worker, &thread_pool] {
+            process.write(root.path());
+        }
+        let mut reader = ProcReader::with_root(root.path());
+        assert_eq!(
+            reader.read(30).launcher_cmdlines,
+            vec![
+                ["vllm", "serve", "Org/Model", "--served-model-name", "chat"]
+                    .map(String::from)
+                    .to_vec(),
+                vec!["containerd-shim".to_string(), "--flag".to_string()],
+            ]
+        );
+        assert_eq!(reader.read(40).launcher_cmdlines.len(), 2);
+        assert_eq!(reader.read(10).launcher_cmdlines, Vec::<Vec<String>>::new());
     }
 
     #[test]

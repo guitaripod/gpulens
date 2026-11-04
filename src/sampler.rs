@@ -43,6 +43,7 @@ impl Sampler {
         let raw = self.backend.sample()?;
         let live: HashSet<Pid> = raw.processes.iter().map(|p| p.pid).collect();
         self.reader.retain_only(&live);
+        self.identifier.refresh_served(&live);
         let mut processes = Vec::with_capacity(raw.processes.len());
         for proc in raw.processes {
             let meta = match self.backend.process_meta(proc.pid) {

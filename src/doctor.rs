@@ -48,7 +48,7 @@ pub fn run(config_path: &Path, config: &Config, demo: bool, skip_ai: bool) -> bo
             report.info(format!("AI helper: {text}"));
         } else if healthy {
             report.ok(format!("AI helper: {text}"));
-            preview_narration(&mut report, &settings, demo);
+            preview_narration(&mut report, &settings, config.llm.base_url.as_deref(), demo);
         } else {
             report.warn(format!("AI helper: {text}. gpulens still works with fixed wording; `gpulens setup` can fix this."));
         }
@@ -143,18 +143,22 @@ fn check_catalog(report: &mut Report) {
 }
 
 /// Shows what the helper would say about the GPU right now, so a bad rewrite is visible without opening the interface.
-fn preview_narration(report: &mut Report, settings: &AiSettings, demo: bool) {
+fn preview_narration(
+    report: &mut Report,
+    settings: &AiSettings,
+    base_url: Option<&str>,
+    demo: bool,
+) {
     let Ok((client, _)) = crate::ai::resolve(settings) else {
         return;
     };
     let Ok(backend) = gpu::open(demo) else { return };
     let infos = backend.devices().to_vec();
-    let identifier = crate::classify::Identifier::new(std::sync::Arc::new(std::sync::Mutex::new(
-        Catalog::load(
-            &Catalog::default_user_path(),
-            &Catalog::default_learned_path(),
-        ),
+    let catalog = std::sync::Arc::new(std::sync::Mutex::new(Catalog::load(
+        &Catalog::default_user_path(),
+        &Catalog::default_learned_path(),
     )));
+    let identifier = crate::classify::Identifier::for_machine(catalog, base_url, demo);
     let mut sampler = crate::sampler::Sampler::new(backend, identifier, None);
     let Ok(model) =
         crate::snapshot::collect(&mut sampler, infos, 2, std::time::Duration::from_secs(1))

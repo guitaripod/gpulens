@@ -2,6 +2,17 @@
 
 All notable changes to gpulens are listed here. The format follows [Keep a Changelog](https://keepachangelog.com), and versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+- Model servers under llama-swap are named after their model: the `name` and `description` the model has in the llama-swap config, matched by served model name or port. vLLM and SGLang workers, which rename themselves, are traced to the launcher that holds their arguments.
+
+### Changed
+- vLLM and SGLang servers outside llama-swap are named after the model they serve (`vLLM · Qwen3-8B`) instead of only the engine, the way llama.cpp servers already were. A served model name (`--served-model-name`, `--alias`) now wins over the model file, `-hf` repositories are understood, and split files (`-00001-of-00003`) and `-GGUF` repository suffixes no longer show in the name.
+
+### Fixed
+- Two servers whose model names share their first 28 characters are no longer merged into one row; the name is shortened for display only.
+
 ## [0.1.2] - 2026-10-18
 
 ### Changed

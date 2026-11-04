@@ -124,7 +124,12 @@ fn shared_catalog() -> Arc<Mutex<Catalog>> {
 fn print_snapshot(common: &Common, config: &Config, samples: u32, json: bool) -> Result<()> {
     let backend = gpu::open(common.demo)?;
     let infos = backend.devices().to_vec();
-    let mut sampler = Sampler::new(backend, Identifier::new(shared_catalog()), None);
+    let identifier = Identifier::for_machine(
+        shared_catalog(),
+        config.llm.base_url.as_deref(),
+        common.demo,
+    );
+    let mut sampler = Sampler::new(backend, identifier, None);
     let interval = config.interval().max(Duration::from_millis(500));
     let model = snapshot::collect(&mut sampler, infos, samples, interval)?;
     if json {
@@ -156,7 +161,11 @@ fn run_tui(common: &Common, config: Config) -> Result<()> {
         )
     });
 
-    let identifier = Identifier::new(Arc::clone(&catalog));
+    let identifier = Identifier::for_machine(
+        Arc::clone(&catalog),
+        config.llm.base_url.as_deref(),
+        common.demo,
+    );
     let mut sampler = Sampler::new(backend, identifier, ai_handle.clone());
     let mut model = Model::new(infos, config.interval(), config.history())
         .with_tuning(Tuning::for_interface(config.calm, config.animate));

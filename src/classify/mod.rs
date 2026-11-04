@@ -1,16 +1,23 @@
 //! "What is this process?": the user's catalog first, then built-in rules, then anything the language model has learned.
 
 pub mod rules;
+pub mod served;
 pub mod steam;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::catalog::Catalog;
-use crate::types::{Category, Identity, IdentitySource, ProcMeta};
+use crate::types::{Category, Identity, IdentitySource, Pid, ProcMeta};
+
+use served::ServedModels;
+
+const MODEL_SERVERS: [&str; 3] = ["llama-server", "vllm", "sglang"];
 
 pub struct Identifier {
     steam: steam::SteamLibrary,
     catalog: Arc<Mutex<Catalog>>,
+    served: ServedModels,
 }
 
 impl Identifier {
@@ -18,7 +25,22 @@ impl Identifier {
         Self {
             steam: steam::SteamLibrary::discover(),
             catalog,
+            served: ServedModels::default(),
         }
+    }
+
+    /// The identifier for this machine, naming model servers through the llama-swap at `base_url`. Demo processes are made up, so they keep their plain names.
+    pub fn for_machine(catalog: Arc<Mutex<Catalog>>, base_url: Option<&str>, demo: bool) -> Self {
+        let mut identifier = Self::new(catalog);
+        if let Some(base_url) = base_url.filter(|_| !demo) {
+            identifier.served = ServedModels::at(base_url);
+        }
+        identifier
+    }
+
+    /// Tells the llama-swap reader which processes are on the GPU, so a new one is named soon.
+    pub fn refresh_served(&mut self, live: &HashSet<Pid>) {
+        self.served.refresh(live);
     }
 
     /// An identifier with an empty catalog and no Steam libraries, for tests and one-shot tools.
@@ -27,6 +49,7 @@ impl Identifier {
         Self {
             steam: steam::SteamLibrary::with_roots(Vec::new()),
             catalog: Arc::new(Mutex::new(Catalog::empty())),
+            served: ServedModels::default(),
         }
     }
 
@@ -55,51 +78,41 @@ impl Identifier {
             return identity.clone();
         }
         if let Some(identity) = rules::classify(meta, &self.steam) {
-            return name_served_model(identity, meta);
+            return self.name_served_model(identity, meta);
         }
         known.unwrap_or_else(|| Identity::fallback(meta))
     }
 }
 
-/// Several llama.cpp servers usually run side by side, so each is named after the model file it serves.
-fn name_served_model(identity: Identity, meta: &ProcMeta) -> Identity {
-    if !identity.key.starts_with("llama-server") {
-        return identity;
-    }
-    let Some(model) = served_model_name(&meta.cmdline) else {
-        return identity;
-    };
-    Identity {
-        key: format!("{}:{}", identity.key, model.to_lowercase()),
-        name: format!("{} · {model}", identity.name),
-        ..identity
-    }
-}
-
-/// The file stem of the `-m` or `--model` argument, without a `.gguf` extension and capped in length.
-fn served_model_name(cmdline: &[String]) -> Option<String> {
-    let position = cmdline.iter().position(|a| a == "-m" || a == "--model")?;
-    let path = cmdline.get(position + 1)?;
-    let file = path.rsplit('/').next()?;
-    let stem = strip_quantisation(file.strip_suffix(".gguf").unwrap_or(file));
-    (!stem.is_empty()).then(|| stem.chars().take(28).collect())
-}
-
-/// Drops a trailing quantisation tag such as `-Q4_K_M`, `-q8_0` or `-f16`, which says how the model was compressed rather than what it is.
-fn strip_quantisation(stem: &str) -> &str {
-    let lower = stem.to_ascii_lowercase();
-    let tag_start = lower
-        .rmatch_indices(['-', '_', '.'])
-        .find_map(|(index, _)| {
-            let tag = &lower[index + 1..];
-            let quant = tag.starts_with('q') && tag[1..].starts_with(|c: char| c.is_ascii_digit())
-                || tag.starts_with("iq") && tag[2..].starts_with(|c: char| c.is_ascii_digit())
-                || matches!(tag, "f16" | "f32" | "bf16" | "fp16");
-            quant.then_some(index)
-        });
-    match tag_start {
-        Some(index) if index > 0 => &stem[..index],
-        _ => stem,
+impl Identifier {
+    /// Several model servers often run side by side, so each is named after what it serves: the name the model has in llama-swap when it runs there, else the model it was started with.
+    fn name_served_model(&self, identity: Identity, meta: &ProcMeta) -> Identity {
+        let engine = identity.key.split(['@', ':']).next().unwrap_or_default();
+        if !MODEL_SERVERS.contains(&engine) {
+            return identity;
+        }
+        let Some(served) = self.served.served_by(meta) else {
+            return identity;
+        };
+        let name = if served.named_by_llama_swap {
+            served.name
+        } else {
+            format!("{} · {}", identity.name, served.name)
+        };
+        let description = match served.description {
+            Some(descriptor) => format!("{descriptor}. {}", identity.description),
+            None => identity.description,
+        };
+        let key = match served.id {
+            Some(id) => format!("{}:{}", identity.key, id.to_lowercase()),
+            None => identity.key,
+        };
+        Identity {
+            key,
+            name,
+            description,
+            ..identity
+        }
     }
 }
 
@@ -163,16 +176,41 @@ mod tests {
     }
 
     #[test]
-    fn quantisation_tags_are_dropped_from_model_names() {
-        assert_eq!(
-            strip_quantisation("Qwen3-4B-Instruct-2507-Q4_K_M"),
-            "Qwen3-4B-Instruct-2507"
+    fn model_servers_under_llama_swap_wear_its_display_name() {
+        let mut identifier = Identifier::without_catalog();
+        identifier.served = ServedModels::with_running(vec![served::RunningModel {
+            id: "groot-19b-a3b-nvfp4".into(),
+            name: Some("Groot".into()),
+            description: Some("Groot 19B · vLLM · NVFP4 · MTP · 256K".into()),
+            port: Some(10006),
+        }]);
+        let worker = ProcMeta {
+            comm: "VLLM::EngineCor".into(),
+            exe: Some(PathBuf::from("/usr/bin/python3.12")),
+            cmdline: vec!["VLLM::EngineCore".into()],
+            launcher_cmdlines: vec![
+                [
+                    "vllm",
+                    "serve",
+                    "GrootTeam/Groot",
+                    "--served-model-name",
+                    "groot-19b-a3b-nvfp4",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ],
+            ..meta("python3.12", &[])
+        };
+        let identity = identifier.identify(&worker);
+        assert_eq!(identity.name, "Groot");
+        assert_eq!(identity.key, "vllm:groot-19b-a3b-nvfp4");
+        assert!(
+            identity
+                .description
+                .starts_with("Groot 19B · vLLM · NVFP4 · MTP · 256K. Serves")
         );
-        assert_eq!(strip_quantisation("unrager-4b-q8_0"), "unrager-4b");
-        assert_eq!(strip_quantisation("llama-3.1-8b-f16"), "llama-3.1-8b");
-        assert_eq!(strip_quantisation("mistral-7b-iq4_xs"), "mistral-7b");
-        assert_eq!(strip_quantisation("plain-model"), "plain-model");
-        assert_eq!(strip_quantisation("q4-experiment"), "q4-experiment");
+        let unmanaged = identifier.identify(&meta("vllm", &["vllm", "serve", "Org/Other-7B"]));
+        assert_eq!(unmanaged.name, "vLLM · Other-7B");
     }
 
     #[test]
@@ -220,6 +258,7 @@ mod tests {
         let identifier = Identifier {
             steam: steam::SteamLibrary::with_roots(Vec::new()),
             catalog,
+            served: ServedModels::default(),
         };
         let learned = identifier.identify(&meta("mystery-tool", &["mystery-tool"]));
         assert_eq!(
