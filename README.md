@@ -40,7 +40,7 @@ nvtop and nvidia-smi list process IDs and numbers. gpulens groups processes into
 
 ✅ verified on real hardware · 🟡 written and tested, never run on the real thing · ⬜ not there yet
 
-**By the numbers:** 390 tests and clean `clippy`, builds on Rust 1.88 and current stable, about 0.5% CPU while still and under 2% while animating, one 5 MB binary.
+**By the numbers:** 428 tests and clean `clippy`, builds on Rust 1.88 and current stable, about 0.5% CPU while still and under 2% while animating, one 5 MB binary.
 
 **Next:** a real multi-GPU run, an AUR package, publishing to crates.io, unified-memory support. See [CHANGELOG.md](CHANGELOG.md) for what changed and [CONTRIBUTING.md](CONTRIBUTING.md) if you want to help.
 
@@ -131,7 +131,7 @@ What it does:
 2. **Rewrites the headline** in friendlier words when the situation changes. Off by default (`narrate = true` turns it on), because it keeps the model busy and loaded on a busy desktop. A rewrite is discarded if it contains a number that is not in the readings, and it is only shown while it still describes the current situation. Press `a` to compare with the plain wording.
 3. **Explains an app** on request (`e`).
 
-What it does not do: it never sees your screen or files. For unfamiliar programs it sends the executable path and a scrubbed command line (secrets and long tokens removed, home directory shortened) to the server you chose, which is local unless you configured otherwise. It is never started or loaded behind your back: `setup` asks before using a model that is not already loaded, because starting one can push other models off the GPU. All calls run on a background thread with timeouts and a circuit breaker; if the server is slow or gone, the interface does not notice.
+What it does not do: it never sees your screen or files. For unfamiliar programs it sends the executable path and a scrubbed command line (secrets and long tokens removed, home directory shortened) to the server you chose, which is local unless you configured otherwise. It is also shown the working directory, the launcher command line and the container id, and it refuses to name a program after the launcher or its systemd unit. It is never started or loaded behind your back: `setup` asks before using a model that is not already loaded, because starting one can push other models off the GPU. All calls run on a background thread with timeouts and a circuit breaker; if the server is slow or gone, the interface does not notice.
 
 `gpulens setup` finds servers on the usual local ports (or `--url`), picks the best small instruction model (embedding, reranking and thinking models are skipped), runs a real structured-output test, names the unfamiliar programs currently on your GPU, and writes the config. `--dry-run` shows what it would do.
 
@@ -163,11 +163,13 @@ Your own names for programs go in `~/.config/gpulens/catalog.toml` and take prio
 
 ```toml
 [[app]]
-match = "python3 ComfyUI/main.py"   # a process signature; a trailing * matches a prefix
+match = "python3.12 /home/you/Dev/ComfyUI/main.py"   # the process signature
 name = "ComfyUI"
 category = "ai"                     # ai, game, video, creative, browser, desktop, dev, system, other
 description = "Image generation."
 ```
+
+A match is the process key: the executable name, the absolute script path when the process is an interpreter, and the `--type` role when it has one; a trailing `*` matches any key that starts with it, so `python3.12 /home/you/Dev/ComfyUI/*` covers every script in that checkout.
 
 `gpulens doctor` lists any problem in either file.
 

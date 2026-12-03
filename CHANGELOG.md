@@ -6,12 +6,20 @@ All notable changes to gpulens are listed here. The format follows [Keep a Chang
 
 ### Added
 - Model servers under llama-swap are named after their model: the `name` and `description` the model has in the llama-swap config, matched by served model name or port. vLLM and SGLang workers, which rename themselves, are traced to the launcher that holds their arguments.
+- Read each process's working directory and show it, and add `identity_source`, `cwd`, `parent_pid` and `parent` to `snapshot --json` (additive, the schema stays 1).
+- Name the working directory in the detail pane and mark identities the AI helper learned.
+- Cover more local AI servers with built-in rules, including a ComfyUI server started from its own folder with a bare `main.py`.
 
 ### Changed
 - vLLM and SGLang servers outside llama-swap are named after the model they serve (`vLLM · Qwen3-8B`) instead of only the engine, the way llama.cpp servers already were. A served model name (`--served-model-name`, `--alias`) now wins over the model file, `-hf` repositories are understood, and split files (`-00001-of-00003`) and `-GGUF` repository suffixes no longer show in the name.
+- Name a program launched as a bare `main.py` from its own folder, instead of letting every `python main.py` share one identity.
+- Give the AI helper the working directory, the launcher command line and the container id, and tell it that the launcher, the unit and the container say what started a program, never what it is.
+- Reject an answer that merely echoes the launcher, its systemd unit or the container runtime.
 
 ### Fixed
 - Two servers whose model names share their first 28 characters are no longer merged into one row; the name is shortened for display only.
+- Show a ComfyUI server started from its own folder as ComfyUI rather than `omp-bridge`: the learned cache keyed it by script name alone, and the classifier had only the launcher's systemd unit to go on.
+- Drop learned cache v1 answers keyed by a script name alone on upgrade, so affected programs are named again from their own folder.
 
 ## [0.1.2] - 2026-10-18
 
