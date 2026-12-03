@@ -1,5 +1,6 @@
 //! Human-readable numbers and width-aware text trimming.
 
+use std::path::Path;
 use std::time::Duration;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -167,6 +168,22 @@ pub fn join_names(names: &[String]) -> String {
     }
 }
 
+/// A working directory as a person writes it: the account's home becomes `~`.
+pub fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    for root in ["/home/", "/Users/"] {
+        if let Some(at) = text.find(root) {
+            let after = &text[at + root.len()..];
+            return match after.split_once('/') {
+                Some((user, rest)) if !user.is_empty() => format!("~/{rest}"),
+                _ if !after.is_empty() && !after.contains('/') => "~".to_string(),
+                _ => text.into_owned(),
+            };
+        }
+    }
+    text.into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +263,19 @@ mod tests {
         assert!(cut[1].ends_with('…'), "{cut:?}");
         assert!(wrap("", 10, 2).is_empty());
         assert_eq!(wrap("supercalifragilistic", 8, 1), vec!["superca…"]);
+    }
+
+    #[test]
+    fn a_home_directory_reads_as_a_tilde() {
+        assert_eq!(
+            display_path(Path::new("/home/marcus/Dev/comfyui")),
+            "~/Dev/comfyui"
+        );
+        assert_eq!(display_path(Path::new("/home/marcus")), "~");
+        assert_eq!(
+            display_path(Path::new("/srv/ai/comfyui")),
+            "/srv/ai/comfyui"
+        );
     }
 
     #[test]

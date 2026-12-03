@@ -6,10 +6,10 @@ use serde::Serialize;
 
 use crate::format;
 use crate::gpu::BackendError;
-use crate::model::{DeviceView, Model, Workload};
+use crate::model::{DeviceView, Model, ObservedProc, Workload};
 use crate::narrate::{self, Level};
 use crate::sampler::Sampler;
-use crate::types::DeviceInfo;
+use crate::types::{DeviceInfo, IdentitySource, ProcMeta};
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -144,6 +144,7 @@ struct AppReport {
     encoder_percent: u8,
     decoder_percent: u8,
     memory_bytes: u64,
+    identity_source: IdentitySource,
     processes: Vec<ProcessReport>,
 }
 
@@ -151,6 +152,9 @@ struct AppReport {
 struct ProcessReport {
     pid: u32,
     user: Option<String>,
+    parent_pid: Option<u32>,
+    parent: Option<String>,
+    cwd: Option<String>,
     memory_bytes: Option<u64>,
     gpu_percent: u8,
     command: String,
@@ -208,18 +212,29 @@ fn app_report(workload: &Workload) -> AppReport {
         encoder_percent: workload.enc,
         decoder_percent: workload.dec,
         memory_bytes: workload.mem_bytes,
-        processes: workload
-            .procs
-            .iter()
-            .map(|p| ProcessReport {
-                pid: p.proc.pid,
-                user: p.meta.user.clone(),
-                memory_bytes: p.proc.mem_bytes,
-                gpu_percent: p.proc.util.sm,
-                command: p.meta.command_line(),
-            })
-            .collect(),
+        identity_source: workload.identity.source,
+        processes: workload.procs.iter().map(process_report).collect(),
     }
+}
+
+fn process_report(proc: &ObservedProc) -> ProcessReport {
+    ProcessReport {
+        pid: proc.proc.pid,
+        user: proc.meta.user.clone(),
+        parent_pid: proc.meta.ppid,
+        parent: parent_command(&proc.meta),
+        cwd: proc.meta.cwd.as_deref().map(format::display_path),
+        memory_bytes: proc.proc.mem_bytes,
+        gpu_percent: proc.proc.util.sm,
+        command: proc.meta.command_line(),
+    }
+}
+
+/// The parent process as invoked, which is the program that started this one unless it was orphaned and reparented.
+fn parent_command(meta: &ProcMeta) -> Option<String> {
+    let argv0 = meta.launcher_cmdlines.first()?.first()?;
+    let name = argv0.rsplit('/').next().unwrap_or(argv0);
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 #[cfg(test)]
@@ -256,12 +271,50 @@ mod tests {
         let apps = value["gpus"][0]["apps"].as_array().unwrap();
         assert!(apps.len() >= 8);
         assert!(apps[0]["processes"][0]["pid"].is_u64());
+        assert!(apps[0]["identity_source"].is_string());
         assert!(
             value["gpus"][0]["headline"]
                 .as_str()
                 .unwrap()
                 .contains("GPU")
         );
+    }
+
+    #[test]
+    fn a_process_report_says_where_it_runs_and_what_started_it() {
+        use crate::types::{Category, ContextKind, EngineUtil, GpuProcess, Identity, ProcMeta};
+
+        let observed = ObservedProc {
+            proc: GpuProcess {
+                pid: 7,
+                device: 0,
+                kind: ContextKind::Compute,
+                mem_bytes: Some(1024),
+                util: EngineUtil::default(),
+            },
+            meta: ProcMeta {
+                pid: 7,
+                accessible: true,
+                comm: "python3.12".into(),
+                exe: Some(std::path::PathBuf::from("/usr/bin/python3.12")),
+                cwd: Some(std::path::PathBuf::from("/home/marcus/Dev/comfyui")),
+                cmdline: vec!["python3.12".into(), "main.py".into()],
+                launcher_cmdlines: vec![vec!["bun".into(), "/home/marcus/.bun/bin/omp".into()]],
+                ppid: Some(42),
+                ..ProcMeta::default()
+            },
+            identity: Identity {
+                key: "exe:python3.12 /home/marcus/Dev/comfyui/main.py".into(),
+                name: "python3.12".into(),
+                category: Category::Other,
+                description: String::new(),
+                source: IdentitySource::Fallback,
+            },
+        };
+        let report = process_report(&observed);
+        assert_eq!(report.cwd.as_deref(), Some("~/Dev/comfyui"));
+        assert_eq!(report.parent_pid, Some(42));
+        assert_eq!(report.parent.as_deref(), Some("bun"));
     }
 
     #[test]

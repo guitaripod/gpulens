@@ -11,6 +11,7 @@ use super::widgets;
 use crate::app::App;
 use crate::format;
 use crate::model::Workload;
+use crate::types::IdentitySource;
 
 pub fn render(buf: &mut Buffer, area: Rect, app: &App) {
     let theme = &app.theme;
@@ -30,10 +31,16 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App) {
         );
         return;
     };
+    let source = if workload.identity.source == IdentitySource::Learned {
+        " · learned"
+    } else {
+        ""
+    };
     let title = format!(
-        " {} · {} ",
+        " {} · {}{} ",
         workload.display_name,
-        workload.category().label()
+        workload.category().label(),
+        source
     );
     let block = Block::bordered()
         .border_style(theme.border())
@@ -205,6 +212,12 @@ fn context_line(workload: &Workload) -> String {
     }
     if let Some(unit) = &primary.unit {
         parts.push(format!("service {unit}"));
+    }
+    if let Some(cwd) = &primary.cwd {
+        parts.push(format!(
+            "cwd {}",
+            format::truncate(&format::display_path(cwd), 40)
+        ));
     }
     if let Some(user) = &primary.user {
         parts.push(format!("user {user}"));
