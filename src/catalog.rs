@@ -16,7 +16,7 @@ const APP_ORGANIZATION: &str = "";
 const APP_NAME: &str = "gpulens";
 const USER_FILE_NAME: &str = "catalog.toml";
 const LEARNED_FILE_NAME: &str = "learned.json";
-const LEARNED_VERSION: u32 = 1;
+const LEARNED_VERSION: u32 = 2;
 const NAME_LIMIT: usize = 40;
 const DESCRIPTION_LIMIT: usize = 140;
 const SECS_PER_DAY: u64 = 86_400;
@@ -96,14 +96,18 @@ impl Catalog {
     pub fn load(user_path: &Path, learned_path: &Path) -> Catalog {
         let mut warnings = Vec::new();
         let user = load_user(user_path, &mut warnings);
-        let learned = load_learned(learned_path, &mut warnings);
-        Catalog {
+        let (learned, migrated) = load_learned(learned_path, &mut warnings);
+        let mut catalog = Catalog {
             user,
             learned,
             learned_path: learned_path.to_path_buf(),
             warnings,
-            dirty: false,
+            dirty: migrated,
+        };
+        if migrated {
+            let _ = catalog.save_learned();
         }
+        catalog
     }
 
     /// `catalog.toml` in the platform config directory.
@@ -213,7 +217,8 @@ impl Catalog {
         self.user.len()
     }
 
-    fn lookup_user(&self, signature: &str) -> Option<Identity> {
+    /// Answers from the hand-written catalog only, which is safe even for a program whose own identity is ambiguous.
+    pub fn lookup_user(&self, signature: &str) -> Option<Identity> {
         let lowered = signature.to_lowercase();
         self.user
             .iter()
@@ -347,30 +352,78 @@ fn split_match(raw: &str) -> (String, bool) {
     }
 }
 
-fn load_learned(path: &Path, warnings: &mut Vec<String>) -> BTreeMap<String, LearnedEntry> {
+fn load_learned(path: &Path, warnings: &mut Vec<String>) -> (BTreeMap<String, LearnedEntry>, bool) {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(err) if err.kind() == ErrorKind::NotFound => return BTreeMap::new(),
+        Err(err) if err.kind() == ErrorKind::NotFound => return (BTreeMap::new(), false),
         Err(err) => {
             warnings.push(format!("cannot read {}: {err}", path.display()));
-            return BTreeMap::new();
+            return (BTreeMap::new(), false);
         }
     };
     match parse_learned(&text) {
-        Ok(entries) => entries,
+        Ok(file) => {
+            if let Some(note) = file.note {
+                warnings.push(note);
+            }
+            (file.entries, file.migrated)
+        }
         Err(reason) => {
             warnings.push(quarantine(path, &reason));
-            BTreeMap::new()
+            (BTreeMap::new(), false)
         }
     }
 }
 
-fn parse_learned(text: &str) -> Result<BTreeMap<String, LearnedEntry>, String> {
+struct ParsedLearned {
+    entries: BTreeMap<String, LearnedEntry>,
+    migrated: bool,
+    note: Option<String>,
+}
+
+fn parse_learned(text: &str) -> Result<ParsedLearned, String> {
     let file: LearnedFile = serde_json::from_str(text).map_err(|err| err.to_string())?;
-    if file.version != LEARNED_VERSION {
-        return Err(format!("unsupported version {}", file.version));
+    match file.version {
+        LEARNED_VERSION => Ok(ParsedLearned {
+            entries: file.entries,
+            migrated: false,
+            note: None,
+        }),
+        1 => {
+            let before = file.entries.len();
+            let entries: BTreeMap<String, LearnedEntry> = file
+                .entries
+                .into_iter()
+                .filter(|(signature, _)| !ambiguous_key(signature))
+                .collect();
+            let dropped = before - entries.len();
+            Ok(ParsedLearned {
+                entries,
+                migrated: true,
+                note: (dropped > 0).then(|| {
+                    format!(
+                        "learned cache v1 had {dropped} answers keyed by a script name alone, so any two servers could share one; dropped them and will name each by its own folder"
+                    )
+                }),
+            })
+        }
+        other => Err(format!("unsupported version {other}")),
     }
-    Ok(file.entries)
+}
+
+/// A version-1 key that could not tell two programs apart: an interpreter with no script, or with a script that was never resolved against the process's working directory.
+fn ambiguous_key(signature: &str) -> bool {
+    let mut parts = signature.split_whitespace();
+    let Some(exe) = parts.next() else {
+        return false;
+    };
+    if !crate::types::is_interpreter(exe) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(script) => script.starts_with("type=") || !script.starts_with('/'),
+    }
 }
 
 /// Moves an unreadable cache to `<name>.corrupt` so the next save starts clean without destroying the evidence.
@@ -435,7 +488,7 @@ mod tests {
 
     const COMFY_CATALOG: &str = r#"
 [[app]]
-match = "python3 ComfyUI/main.py"
+match = "python3 /srv/ai/ComfyUI/main.py"
 name = "ComfyUI"
 category = "ai"
 description = "Image generation."
@@ -491,19 +544,22 @@ category = "game"
         let (_dir, user, learned) = sandbox();
         put(&user, COMFY_CATALOG);
         let catalog = Catalog::load(&user, &learned);
-        let exact = catalog.lookup("python3 ComfyUI/main.py").unwrap();
+        let exact = catalog.lookup("python3 /srv/ai/ComfyUI/main.py").unwrap();
         assert_eq!(exact.name, "ComfyUI");
         assert_eq!(exact.category, Category::Ai);
         assert_eq!(exact.description, "Image generation.");
         assert_eq!(exact.source, IdentitySource::Catalog);
         assert_eq!(exact.key, "app:comfyui");
         assert_eq!(
-            catalog.lookup("PYTHON3 comfyui/MAIN.py").unwrap().name,
+            catalog
+                .lookup("PYTHON3 /SRV/AI/comfyui/MAIN.PY")
+                .unwrap()
+                .name,
             "ComfyUI"
         );
         assert!(
             catalog
-                .lookup("python3 ComfyUI/main.py --port 8188")
+                .lookup("python3 /srv/ai/ComfyUI/main.py --port 8188")
                 .is_none()
         );
         assert_eq!(catalog.lookup("steamwebhelper").unwrap().name, "Steam");
@@ -511,7 +567,7 @@ category = "game"
             catalog.lookup("STEAMWEBHELPER").unwrap().category,
             Category::Game
         );
-        assert!(catalog.lookup("python3 ComfyUI/other.py").is_none());
+        assert!(catalog.lookup("python3 /srv/ai/ComfyUI/other.py").is_none());
         assert!(catalog.warnings().is_empty());
     }
 
@@ -527,14 +583,17 @@ name = "Python"
 category = "dev"
 
 [[app]]
-match = "python3 ComfyUI/main.py"
+match = "python3 /srv/ai/ComfyUI/main.py"
 name = "ComfyUI"
 category = "ai"
 "#,
         );
         let catalog = Catalog::load(&user, &learned);
         assert_eq!(
-            catalog.lookup("python3 ComfyUI/main.py").unwrap().name,
+            catalog
+                .lookup("python3 /srv/ai/ComfyUI/main.py")
+                .unwrap()
+                .name,
             "Python"
         );
         assert_eq!(catalog.user_len(), 2);
@@ -546,7 +605,7 @@ category = "ai"
         put(&user, COMFY_CATALOG);
         let mut catalog = Catalog::load(&user, &learned);
         catalog.record_learned(
-            "python3 ComfyUI/main.py",
+            "python3 /srv/ai/ComfyUI/main.py",
             "Guess",
             Category::Dev,
             "",
@@ -559,7 +618,7 @@ category = "ai"
             "Unknown.",
             "qwen3-4b",
         );
-        let user_answer = catalog.lookup("python3 ComfyUI/main.py").unwrap();
+        let user_answer = catalog.lookup("python3 /srv/ai/ComfyUI/main.py").unwrap();
         assert_eq!(user_answer.name, "ComfyUI");
         assert_eq!(user_answer.source, IdentitySource::Catalog);
         let learned_answer = catalog.lookup("mystery-tool").unwrap();
@@ -670,6 +729,39 @@ category = "Dev"
     }
 
     #[test]
+    fn a_version_one_cache_loses_only_the_keys_that_named_no_folder() {
+        let (_dir, user, learned) = sandbox();
+        let text = json!({
+            "version": 1,
+            "entries": {
+                "python3.12 main.py": learned_json("omp-bridge", NOW),
+                "python3.11": learned_json("opencode-serve", NOW),
+                "python3 ComfyUI/main.py": learned_json("ComfyUI", NOW),
+                "ffmpeg": learned_json("FFmpeg", NOW),
+                "vivaldi-bin type=gpu-process": learned_json("Vivaldi", NOW)
+            }
+        })
+        .to_string();
+        put(&learned, &text);
+
+        let catalog = Catalog::load(&user, &learned);
+
+        assert!(catalog.lookup("python3.12 main.py").is_none());
+        assert!(catalog.lookup("python3.11").is_none());
+        assert!(catalog.lookup("python3 ComfyUI/main.py").is_none());
+        assert_eq!(catalog.lookup("ffmpeg").unwrap().name, "FFmpeg");
+        assert_eq!(
+            catalog.lookup("vivaldi-bin type=gpu-process").unwrap().name,
+            "Vivaldi"
+        );
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&learned).unwrap()).unwrap();
+        assert_eq!(rewritten["version"], 2);
+        assert!(rewritten["entries"].get("ffmpeg").is_some());
+        assert!(catalog.warnings().iter().any(|w| w.contains("script name")));
+    }
+
+    #[test]
     fn learned_answers_round_trip_through_save_and_load() {
         let (_dir, user, learned) = sandbox();
         let mut catalog = Catalog::load(&user, &learned);
@@ -682,7 +774,7 @@ category = "Dev"
         );
         catalog.save_learned().unwrap();
         let text = fs::read_to_string(&learned).unwrap();
-        assert!(text.contains("\"version\": 1"), "{text}");
+        assert!(text.contains("\"version\": 2"), "{text}");
         assert!(text.contains("\"category\": \"media\""), "{text}");
         let reloaded = Catalog::load(&user, &learned);
         assert_eq!(reloaded.learned_len(), 1);
@@ -806,7 +898,7 @@ category = "Dev"
     fn prune_leaves_the_cache_untouched_when_nothing_is_old() {
         let (_dir, user, learned) = sandbox();
         let text = json!({
-            "version": 1,
+            "version": 2,
             "entries": {
                 "fresh": learned_json("Fresh", NOW - DAY)
             }

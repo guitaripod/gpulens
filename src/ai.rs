@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::llm::client::{ChatClient, JsonRequest};
 use crate::llm::discover::{self, Choice, Flavor};
 use crate::narrate::{self, Facts};
-use crate::types::Category;
+use crate::types::{Category, ProcMeta};
 
 const QUEUE_DEPTH: usize = 16;
 const RETRY_AFTER_UNAVAILABLE: Duration = Duration::from_secs(60);
@@ -56,8 +56,47 @@ pub struct ClassifyRequest {
     pub signature: String,
     pub executable: String,
     pub command_line: String,
+    /// The working directory. It names a program that was started as a generic entry point such as `main.py`.
+    pub directory: Option<String>,
+    /// What started the process. It says who launched the program, never what the program is.
+    pub launcher: Option<String>,
     pub container: Option<String>,
+    pub container_id: Option<String>,
     pub unit: Option<String>,
+}
+
+impl ClassifyRequest {
+    /// The one place that decides what the model is allowed to see, so the sampler and the setup wizard cannot drift apart.
+    pub fn for_proc(meta: &ProcMeta) -> Self {
+        Self {
+            signature: meta.signature(),
+            executable: scrub_path(
+                &meta
+                    .exe
+                    .as_ref()
+                    .map_or_else(|| meta.comm.clone(), |p| p.display().to_string()),
+            ),
+            command_line: scrub_command_line(&meta.cmdline),
+            directory: meta
+                .cwd
+                .as_ref()
+                .map(|path| scrub_path(&path.display().to_string())),
+            launcher: meta
+                .launcher_cmdlines
+                .first()
+                .filter(|args| !args.is_empty())
+                .map(|args| scrub_command_line(args)),
+            container: meta
+                .container
+                .as_ref()
+                .map(|container| container.runtime.label().to_string()),
+            container_id: meta
+                .container
+                .as_ref()
+                .map(|container| container.short_id().to_string()),
+            unit: meta.unit.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -397,7 +436,7 @@ pub fn classify_with(
 ) -> Result<VerifiedIdentity, JobError> {
     let prompt = classify_prompt(request);
     let answer: ClassifyAnswer = ask(client, &prompt, "program_identity", &classify_schema(), 220)?;
-    validate_classification(answer)
+    validate_classification(answer, request)
         .ok_or_else(|| JobError::Rejected("the model was unsure about this program".into()))
 }
 
@@ -406,7 +445,7 @@ pub struct Prompt {
     pub user: String,
 }
 
-const CLASSIFY_SYSTEM: &str = "You identify Linux programs for a GPU monitor. Every process you are shown is already known to be holding the GPU, so never doubt that. From the executable path and command line, say what the program is and what it most likely does with the GPU, in plain words for a non-expert. Rules: name is the product's usual short name (at most 30 characters). description is one plain sentence of at most 90 characters, no jargon. category is one of ai, game, video, creative, browser, desktop, dev, system, other. confidence is high only when the name or path clearly identifies the program, medium for a good guess, low when you are guessing blindly; when low, use category other and the description 'Unrecognised program.' Never invent product names.\nExamples:\nInput: {\"executable\":\"/usr/bin/ffmpeg\",\"command_line\":\"ffmpeg -i in.mp4 -c:v hevc_nvenc out.mp4\"}\nOutput: {\"name\":\"FFmpeg\",\"category\":\"video\",\"description\":\"Converts video using the GPU's hardware encoder.\",\"confidence\":\"high\"}\nInput: {\"executable\":\"/opt/acme/zq-daemon\",\"command_line\":\"zq-daemon --serve\"}\nOutput: {\"name\":\"zq-daemon\",\"category\":\"other\",\"description\":\"Unrecognised program.\",\"confidence\":\"low\"}";
+const CLASSIFY_SYSTEM: &str = "You identify Linux programs for a GPU monitor. Every process you are shown is already known to be holding the GPU, so never doubt that. Read the evidence in this order: the directory and the script path in the command line say what the program is; when the command line is only a generic entry point such as main.py, server.py or launch.py, or a bare interpreter, name the project that owns the directory. launcher_command_line, launcher_unit and the container fields say what started or packaged the process, never what the program is. Rules: name is the product's usual short name (at most 40 characters). description is one plain sentence of at most 140 characters, no jargon. category is one of ai, game, video, creative, browser, desktop, dev, system, other. confidence is high only when the directory, executable or script path clearly identifies the product, medium for a good guess, low when the evidence names only a launcher, a service unit, a container or a parent process; when low, use category other and the description 'Unrecognised program.' Never name a program after its launcher, its service unit, a container runtime or a parent process, and never invent product names.\nExamples:\nInput: {\"executable\":\"/usr/bin/ffmpeg\",\"command_line\":\"ffmpeg -i in.mp4 -c:v hevc_nvenc out.mp4\",\"directory\":\"/home/u\"}\nOutput: {\"name\":\"FFmpeg\",\"category\":\"video\",\"description\":\"Converts video using the GPU's hardware encoder.\",\"confidence\":\"high\"}\nInput: {\"executable\":\"~/.venv/bin/python3.12\",\"command_line\":\".venv/bin/python main.py --listen 127.0.0.1 --port 8190\",\"directory\":\"~/Dev/comfyui\",\"launcher_command_line\":\"bun /home/u/.bun/bin/omp\",\"launcher_unit\":\"omp-bridge.service\"}\nOutput: {\"name\":\"ComfyUI\",\"category\":\"ai\",\"description\":\"Node-based image generation server; keeps models loaded between runs.\",\"confidence\":\"high\"}\nInput: {\"executable\":\"/usr/bin/python3.12\",\"command_line\":\"python3.12 main.py --listen 0.0.0.0:8190\",\"launcher_unit\":\"omp-bridge.service\"}\nOutput: {\"name\":\"python3.12\",\"category\":\"other\",\"description\":\"Unrecognised program.\",\"confidence\":\"low\"}";
 
 const NARRATE_SYSTEM: &str = "You narrate a GPU monitor for a gamer or hobbyist who does not know GPU jargon. Rewrite the current situation as one or two friendly, concrete sentences. Use ONLY the facts in the JSON: never invent apps, causes or advice. Prefer words over exact percentages (barely used, about half, nearly full) and quote memory sizes exactly as given. Name the app that matters most. Add a tip only when a finding suggests an action; otherwise leave the tip empty. No filler, no reassurance, no markdown.";
 
@@ -416,8 +455,11 @@ pub fn classify_prompt(request: &ClassifyRequest) -> Prompt {
     let user = json!({
         "executable": request.executable,
         "command_line": request.command_line,
+        "directory": request.directory,
+        "launcher_command_line": request.launcher,
+        "launcher_unit": request.unit,
         "container": request.container,
-        "service_unit": request.unit,
+        "container_id": request.container_id,
     })
     .to_string();
     Prompt {
@@ -445,9 +487,9 @@ fn classify_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "name": {"type": "string", "description": "Short product name, at most 30 characters"},
+            "name": {"type": "string", "description": "Short product name, at most 40 characters"},
             "category": {"type": "string", "enum": ["ai", "game", "video", "creative", "browser", "desktop", "dev", "system", "other"]},
-            "description": {"type": "string", "description": "One plain sentence, at most 90 characters, saying what it does with the GPU"},
+            "description": {"type": "string", "description": "One plain sentence, at most 140 characters, saying what it does with the GPU"},
             "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
         },
         "required": ["name", "category", "description", "confidence"],
@@ -505,8 +547,11 @@ pub struct VerifiedIdentity {
     pub description: String,
 }
 
-/// Accepts a classification only when the model was confident and the fields are sane.
-fn validate_classification(answer: ClassifyAnswer) -> Option<VerifiedIdentity> {
+/// Accepts a classification only when the model was confident, the fields are sane, and the name describes the program rather than whatever launched it.
+fn validate_classification(
+    answer: ClassifyAnswer,
+    request: &ClassifyRequest,
+) -> Option<VerifiedIdentity> {
     if answer.confidence.trim().eq_ignore_ascii_case("low") {
         return None;
     }
@@ -516,11 +561,47 @@ fn validate_classification(answer: ClassifyAnswer) -> Option<VerifiedIdentity> {
     if name.is_empty() || description.is_empty() || name.contains('/') {
         return None;
     }
+    if echoes_launcher(&name, request) {
+        return None;
+    }
     Some(VerifiedIdentity {
         name,
         category,
         description,
     })
+}
+
+/// Whether the name is only the launcher, the service unit or the packaging, which is how a `python main.py` in an `omp-bridge.service` cgroup once became "omp-bridge". A name that the directory, the executable or the command line supports is always allowed, so a program can be named after its own unit.
+fn echoes_launcher(name: &str, request: &ClassifyRequest) -> bool {
+    let wanted = crate::catalog::slug(name);
+    if wanted.is_empty() {
+        return true;
+    }
+    let evidence = [
+        request.directory.as_deref(),
+        Some(request.executable.as_str()),
+        Some(request.command_line.as_str()),
+    ]
+    .into_iter()
+    .flatten();
+    if evidence
+        .into_iter()
+        .any(|text| crate::catalog::slug(text).contains(&wanted))
+    {
+        return false;
+    }
+    let unit_stem = request
+        .unit
+        .as_deref()
+        .map(|unit| unit.split('.').next().unwrap_or(unit));
+    let launcher = request
+        .launcher
+        .as_deref()
+        .and_then(|line| line.split_whitespace().next());
+    [unit_stem, launcher, request.container.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|other| crate::catalog::slug(other) == wanted)
 }
 
 /// A headline has room for two sentences. Models ignore length hints, so keep the first two and replace spaced dashes with commas.
@@ -830,7 +911,20 @@ mod tests {
             description: "Does things.".into(),
             confidence: "low".into(),
         };
-        assert!(validate_classification(answer).is_none());
+        assert!(validate_classification(answer, &request()).is_none());
+    }
+
+    fn request() -> ClassifyRequest {
+        ClassifyRequest {
+            signature: "python3.12 /home/u/Dev/comfyui/main.py".into(),
+            executable: "/usr/bin/python3.12".into(),
+            command_line: "python3.12 main.py --listen 127.0.0.1 --port 8190".into(),
+            directory: Some("/home/u/Dev/comfyui".into()),
+            launcher: Some("bun /home/u/.bun/bin/omp __omp_worker_daemon_broker".into()),
+            container: None,
+            container_id: None,
+            unit: None,
+        }
     }
 
     #[test]
@@ -841,10 +935,23 @@ mod tests {
             description: "Turns speech\ninto text.".into(),
             confidence: "high".into(),
         };
-        let verified = validate_classification(answer).unwrap();
+        let verified = validate_classification(answer, &request()).unwrap();
         assert_eq!(verified.name, "Whisper server");
         assert_eq!(verified.category, Category::Ai);
         assert_eq!(verified.description, "Turns speech into text.");
+    }
+
+    #[test]
+    fn a_name_supported_by_its_folder_survives_a_matching_unit() {
+        let mut request = request();
+        request.unit = Some("comfyui.service".into());
+        let answer = ClassifyAnswer {
+            name: "ComfyUI".into(),
+            category: "ai".into(),
+            description: "Node-based image generation server.".into(),
+            confidence: "high".into(),
+        };
+        assert!(validate_classification(answer, &request).is_some());
     }
 
     #[test]
@@ -855,14 +962,37 @@ mod tests {
             description: "d".into(),
             confidence: "high".into(),
         };
-        assert!(validate_classification(bad_category).is_none());
+        assert!(validate_classification(bad_category, &request()).is_none());
         let path_name = ClassifyAnswer {
             name: "/usr/bin/x".into(),
             category: "other".into(),
             description: "d".into(),
             confidence: "high".into(),
         };
-        assert!(validate_classification(path_name).is_none());
+        assert!(validate_classification(path_name, &request()).is_none());
+    }
+
+    #[test]
+    fn a_name_borrowed_from_the_launcher_is_rejected() {
+        let mut launched_by_omp = request();
+        launched_by_omp.unit = Some("omp-bridge.service".into());
+        let borrowed = ClassifyAnswer {
+            name: "omp-bridge".into(),
+            category: "dev".into(),
+            description: "A Python script running a local server.".into(),
+            confidence: "high".into(),
+        };
+        assert!(validate_classification(borrowed, &launched_by_omp).is_none());
+
+        let mut own_name = launched_by_omp.clone();
+        own_name.executable = "/home/u/.local/bin/omp-bridge".into();
+        let itself = ClassifyAnswer {
+            name: "omp-bridge".into(),
+            category: "dev".into(),
+            description: "Runs coding agents for the phone app.".into(),
+            confidence: "high".into(),
+        };
+        assert!(validate_classification(itself, &own_name).is_some());
     }
 
     #[test]
@@ -879,16 +1009,28 @@ mod tests {
 
     #[test]
     fn classify_prompt_carries_the_evidence_as_json() {
-        let prompt = classify_prompt(&ClassifyRequest {
-            signature: "python3 ComfyUI/main.py".into(),
-            executable: "python3".into(),
-            command_line: "python3 main.py".into(),
-            container: None,
-            unit: Some("comfyui.service".into()),
-        });
+        let mut request = request();
+        request.unit = Some("comfyui.service".into());
+        let prompt = classify_prompt(&request);
         let value: Value = serde_json::from_str(&prompt.user).unwrap();
-        assert_eq!(value["service_unit"], "comfyui.service");
+        assert_eq!(value["directory"], "/home/u/Dev/comfyui");
+        assert_eq!(value["launcher_unit"], "comfyui.service");
+        assert_eq!(
+            value["launcher_command_line"],
+            "bun /home/u/.bun/bin/omp __omp_worker_daemon_broker"
+        );
         assert_eq!(value["container"], Value::Null);
+        assert_eq!(value["container_id"], Value::Null);
+    }
+
+    #[test]
+    fn the_classifier_is_told_to_prefer_the_directory_over_the_launcher() {
+        for phrase in ["directory", "launcher", "service unit"] {
+            assert!(
+                CLASSIFY_SYSTEM.contains(phrase),
+                "the prompt never mentions {phrase}"
+            );
+        }
     }
 
     #[test]
@@ -949,7 +1091,10 @@ mod tests {
             signature: "zq-daemon".into(),
             executable: "/opt/acme/zq-daemon".into(),
             command_line: "zq-daemon --serve".into(),
+            directory: Some("/srv/zq".into()),
+            launcher: None,
             container: None,
+            container_id: None,
             unit: None,
         })
     }

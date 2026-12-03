@@ -1,7 +1,7 @@
 //! Plain data shared by every layer: sampling, classification, aggregation and UI.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -147,6 +147,9 @@ pub struct ProcMeta {
     pub accessible: bool,
     pub comm: String,
     pub exe: Option<PathBuf>,
+    /// The process's working directory. A bare script argument like `main.py` is resolved against it, so two servers started from different folders keep different identities.
+    #[serde(skip)]
+    pub cwd: Option<PathBuf>,
     pub cmdline: Vec<String>,
     /// Command lines of the parent and grandparent, where a worker that renamed itself keeps its server's arguments.
     #[serde(skip)]
@@ -179,7 +182,7 @@ impl ProcMeta {
     /// A stable fingerprint of "what program is this": executable, interpreter script and `--type=` role, with volatile parts removed. Used as the cache key for learned identities.
     pub fn signature(&self) -> String {
         let mut parts = vec![self.exe_name().to_string()];
-        if let Some(script) = self.interpreter_script() {
+        if let Some(script) = self.script_path() {
             parts.push(script);
         }
         if let Some(role) = self.cmdline.iter().find_map(|a| a.strip_prefix("--type=")) {
@@ -188,23 +191,57 @@ impl ProcMeta {
         parts.join(" ")
     }
 
-    /// For interpreters like `python3 /srv/ComfyUI/main.py`, the last two path components of the script.
-    fn interpreter_script(&self) -> Option<String> {
-        const INTERPRETERS: [&str; 7] = ["python", "node", "java", "ruby", "perl", "bash", "sh"];
-        let exe = self.exe_name();
-        let is_interpreter = INTERPRETERS.iter().any(|i| exe.starts_with(i));
-        if !is_interpreter {
+    /// Whether the signature names one program. An interpreter that was given no script, or whose script stayed relative because the working directory is unreadable, cannot tell two programs apart, so no answer about it is worth caching.
+    pub fn identifiable(&self) -> bool {
+        !is_interpreter(self.exe_name()) || self.script_path().is_some_and(|s| s.starts_with('/'))
+    }
+
+    /// The interpreter's script as an absolute path. A bare `main.py` is resolved against the working directory: `python main.py` in `~/Dev/comfyui` and in `~/AI/Foo` are different programs, and the old key kept only `main.py`. `-m` and `-c` mean inline code, not a script file.
+    fn script_path(&self) -> Option<String> {
+        if !is_interpreter(self.exe_name()) {
             return None;
         }
-        let script = self
-            .cmdline
-            .iter()
-            .skip(1)
-            .find(|a| !a.starts_with('-') && (a.contains('/') || a.contains('.')))?;
-        let components: Vec<&str> = script.split('/').filter(|c| !c.is_empty()).collect();
-        let tail = components.len().saturating_sub(2);
-        Some(components[tail..].join("/"))
+        for arg in self.cmdline.iter().skip(1) {
+            if arg == "-m" || arg == "-c" {
+                return None;
+            }
+            if arg.starts_with('-') || (!arg.contains('/') && !arg.contains('.')) {
+                continue;
+            }
+            let path = Path::new(arg);
+            let resolved = match (path.is_absolute(), self.cwd.as_deref()) {
+                (true, _) => path.to_path_buf(),
+                (false, Some(cwd)) => cwd.join(path),
+                (false, None) => return Some(arg.clone()),
+            };
+            return Some(clean_path(&resolved));
+        }
+        None
     }
+}
+
+/// True for the runtimes whose first script argument names the program. Version suffixes are ignored, so `python3.12` counts and `shotcut` does not.
+pub(crate) fn is_interpreter(exe: &str) -> bool {
+    let base = exe.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    matches!(
+        base,
+        "python" | "node" | "java" | "ruby" | "perl" | "bash" | "sh" | "dash" | "zsh"
+    )
+}
+
+/// Removes `.` and `..` components without touching the filesystem, so symlinked and missing paths keep the caller's spelling.
+fn clean_path(path: &Path) -> String {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.to_string_lossy().into_owned()
 }
 
 /// How an application is grouped and coloured. Order is the display order in summaries.
@@ -312,6 +349,13 @@ mod tests {
         }
     }
 
+    fn meta_in(exe: &str, args: &[&str], cwd: &str) -> ProcMeta {
+        ProcMeta {
+            cwd: Some(PathBuf::from(cwd)),
+            ..meta(exe, args)
+        }
+    }
+
     #[test]
     fn signature_of_plain_binary_is_its_name() {
         assert_eq!(
@@ -321,12 +365,70 @@ mod tests {
     }
 
     #[test]
-    fn signature_keeps_interpreter_script_tail() {
+    fn signature_keeps_absolute_interpreter_script() {
         let m = meta(
             "python3",
             &["python3", "-u", "/srv/ai/ComfyUI/main.py", "--port", "8188"],
         );
-        assert_eq!(m.signature(), "python3 ComfyUI/main.py");
+        assert_eq!(m.signature(), "python3 /srv/ai/ComfyUI/main.py");
+    }
+
+    #[test]
+    fn a_bare_script_is_resolved_against_the_working_directory() {
+        let m = meta_in(
+            "python3.12",
+            &[
+                "python3.12",
+                "main.py",
+                "--listen",
+                "127.0.0.1",
+                "--port",
+                "8190",
+            ],
+            "/home/marcus/Dev/comfyui",
+        );
+        assert_eq!(m.signature(), "python3.12 /home/marcus/Dev/comfyui/main.py");
+        assert!(m.identifiable());
+    }
+
+    #[test]
+    fn the_same_script_in_two_folders_is_two_programs() {
+        let one = meta_in("python3.12", &["python3.12", "main.py"], "/srv/tabby");
+        let two = meta_in("python3.12", &["python3.12", "main.py"], "/srv/comfyui");
+        assert_ne!(one.signature(), two.signature());
+    }
+
+    #[test]
+    fn a_script_whose_folder_is_unknown_is_not_cacheable() {
+        let unresolved = meta("python3.12", &["python3.12", "main.py"]);
+        assert_eq!(unresolved.signature(), "python3.12 main.py");
+        assert!(!unresolved.identifiable());
+        let no_script = meta("python3.12", &["python3.12", "-c", "print(1)"]);
+        assert!(!no_script.identifiable());
+        assert!(meta("ffmpeg", &["ffmpeg", "-i", "a.mp4"]).identifiable());
+    }
+
+    #[test]
+    fn relative_scripts_are_cleaned_before_they_become_a_key() {
+        let m = meta_in("python3", &["python3", "./scripts/../main.py"], "/srv/app");
+        assert_eq!(m.signature(), "python3 /srv/app/main.py");
+    }
+
+    #[test]
+    fn inline_code_and_modules_are_not_scripts() {
+        let module = meta_in("python3", &["python3", "-m", "http.server", "8000"], "/srv");
+        assert_eq!(module.signature(), "python3");
+        assert!(!module.identifiable());
+        let inline = meta_in("python3", &["python3", "-u", "-c", "print(1)"], "/srv");
+        assert_eq!(inline.signature(), "python3");
+        assert!(!inline.identifiable());
+    }
+
+    #[test]
+    fn a_program_whose_name_starts_like_an_interpreter_is_not_one() {
+        let m = meta_in("shotcut", &["shotcut", "main.py"], "/srv/app");
+        assert_eq!(m.signature(), "shotcut");
+        assert!(m.identifiable());
     }
 
     #[test]

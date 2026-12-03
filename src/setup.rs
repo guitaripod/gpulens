@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::ai::{
-    AiSettings, ClassifyRequest, JobError, classify_with, resolve, scrub_command_line, scrub_path,
-};
+use crate::ai::{AiSettings, ClassifyRequest, JobError, classify_with, resolve};
 use crate::catalog::Catalog;
 use crate::classify::Identifier;
 use crate::cli::SetupArgs;
@@ -124,7 +122,10 @@ fn self_test(client: &ChatClient) -> Result<Duration> {
         signature: "llama-server".into(),
         executable: "/usr/bin/llama-server".into(),
         command_line: "llama-server -m model.gguf --port 8080".into(),
+        directory: None,
+        launcher: None,
         container: None,
+        container_id: None,
         unit: None,
     };
     let started = Instant::now();
@@ -153,6 +154,7 @@ fn prelearn(
         .processes
         .iter()
         .filter(|p| p.identity.source == IdentitySource::Fallback && p.meta.accessible)
+        .filter(|p| p.meta.identifiable())
         .filter(|p| seen.insert(p.meta.signature()))
         .map(|p| p.meta.clone())
         .take(MAX_PRELEARN)
@@ -166,21 +168,7 @@ fn prelearn(
     );
     let mut learned = Vec::new();
     for meta in unknown {
-        let request = ClassifyRequest {
-            signature: meta.signature(),
-            executable: scrub_path(
-                &meta
-                    .exe
-                    .as_ref()
-                    .map_or_else(|| meta.comm.clone(), |p| p.display().to_string()),
-            ),
-            command_line: scrub_command_line(&meta.cmdline),
-            container: meta
-                .container
-                .as_ref()
-                .map(|c| c.runtime.label().to_string()),
-            unit: meta.unit.clone(),
-        };
+        let request = ClassifyRequest::for_proc(&meta);
         if let Ok(identity) = classify_with(client, &request) {
             let mut guard = catalog.lock().unwrap_or_else(|p| p.into_inner());
             guard.record_learned(

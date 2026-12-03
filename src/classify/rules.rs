@@ -23,6 +23,8 @@ enum Test {
     Comm(&'static str),
     Arg(&'static str),
     Path(&'static str),
+    /// A fragment of the process's working directory, lowercased. It identifies a server started from its own folder with a generic entry point such as `main.py`.
+    Cwd(&'static str),
     All(&'static [Test]),
 }
 
@@ -332,7 +334,14 @@ const AI_RULES: &[Rule] = &[
         "Runs a large language model for one chat or prompt.",
     ),
     rule(
-        &[Test::Exe("ollama")],
+        &[Test::Exe("llama-swap"), Test::Comm("llama-swap")],
+        "llama-swap",
+        "llama-swap",
+        Category::Ai,
+        "Proxy that starts and swaps local model servers on demand.",
+    ),
+    rule(
+        &[Test::Exe("ollama"), Test::Path("/ollama/runners/")],
         "ollama",
         "Ollama",
         Category::Ai,
@@ -371,6 +380,16 @@ const AI_RULES: &[Rule] = &[
         "Text Generation Inference",
         Category::Ai,
         SERVER,
+    ),
+    rule(
+        &[Test::All(&[
+            Test::Cwd("text-generation-webui"),
+            Test::Arg("server.py"),
+        ])],
+        "text-generation-webui",
+        "Text generation web UI",
+        Category::Ai,
+        "Serves local language models behind a browser chat interface.",
     ),
     rule(
         &[Test::Exe("koboldcpp"), Test::Arg("koboldcpp")],
@@ -431,6 +450,7 @@ const AI_RULES: &[Rule] = &[
         &[
             Test::Arg("comfyui"),
             Test::All(&[Test::Arg("comfy"), Test::Arg("main.py")]),
+            Test::All(&[Test::Cwd("comfyui"), Test::Arg("main.py")]),
         ],
         "comfyui",
         "ComfyUI",
@@ -438,21 +458,49 @@ const AI_RULES: &[Rule] = &[
         "Node-based image and video generation server; keeps models loaded between runs.",
     ),
     rule(
-        &[Test::Arg("stable-diffusion-webui")],
+        &[
+            Test::Arg("stable-diffusion-webui"),
+            Test::All(&[Test::Cwd("stable-diffusion-webui"), Test::Arg("launch.py")]),
+            Test::All(&[Test::Cwd("stable-diffusion-webui"), Test::Arg("webui.sh")]),
+        ],
         "stable-diffusion-webui",
         "Stable Diffusion WebUI",
         Category::Ai,
         IMAGE_SERVER,
     ),
     rule(
-        &[Test::Arg("invokeai")],
+        &[Test::Exe("sd-server"), Test::Exe("sd-cli")],
+        "stable-diffusion-cpp",
+        "stable-diffusion.cpp",
+        Category::Ai,
+        "Runs Stable Diffusion image generation from the command line.",
+    ),
+    rule(
+        &[Test::All(&[Test::Cwd("sd.next"), Test::Arg("launch.py")])],
+        "sd.next",
+        "SD.Next",
+        Category::Ai,
+        "Stable Diffusion WebUI fork that generates images.",
+    ),
+    rule(
+        &[Test::All(&[Test::Cwd("swarmui"), Test::Arg("main.py")])],
+        "swarmui",
+        "SwarmUI",
+        Category::Ai,
+        "Web front end that runs Stable Diffusion image models.",
+    ),
+    rule(
+        &[Test::Arg("invokeai"), Test::Exe("invokeai-web")],
         "invokeai",
         "InvokeAI",
         Category::Ai,
         IMAGE_SERVER,
     ),
     rule(
-        &[Test::Arg("fooocus")],
+        &[
+            Test::Arg("fooocus"),
+            Test::All(&[Test::Cwd("fooocus"), Test::Arg("launch.py")]),
+        ],
         "fooocus",
         "Fooocus",
         Category::Ai,
@@ -503,7 +551,10 @@ const AI_RULES: &[Rule] = &[
         SERVER,
     ),
     rule(
-        &[Test::Arg("tabbyapi")],
+        &[
+            Test::Arg("tabbyapi"),
+            Test::All(&[Test::Cwd("tabbyapi"), Test::Arg("main.py")]),
+        ],
         "tabbyapi",
         "TabbyAPI",
         Category::Ai,
@@ -954,6 +1005,7 @@ struct Probe {
     comm: String,
     line: String,
     path: String,
+    cwd: String,
 }
 
 impl Probe {
@@ -967,6 +1019,11 @@ impl Probe {
                 .as_ref()
                 .map(|path| path.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default(),
+            cwd: meta
+                .cwd
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default(),
         }
     }
 
@@ -976,6 +1033,7 @@ impl Probe {
             Test::Comm(prefix) => self.comm.starts_with(*prefix),
             Test::Arg(needle) => self.line.contains(*needle),
             Test::Path(needle) => self.path.contains(*needle),
+            Test::Cwd(needle) => self.cwd.contains(*needle),
             Test::All(tests) => tests.iter().all(|test| self.matches(test)),
         }
     }
@@ -1419,6 +1477,36 @@ mod tests {
             Category::Ai,
         ),
         (
+            "/usr/bin/llama-swap",
+            &["llama-swap", "-config", "config.yaml"],
+            "llama-swap",
+            Category::Ai,
+        ),
+        (
+            "/usr/lib/ollama/runners/cuda_v12/ollama_llama_server",
+            &["ollama_llama_server", "--model", "x"],
+            "ollama",
+            Category::Ai,
+        ),
+        (
+            "/usr/bin/bash",
+            &["bash", "/srv/stable-diffusion-webui/webui.sh", "--xformers"],
+            "stable-diffusion-webui",
+            Category::Ai,
+        ),
+        (
+            "/srv/stable-diffusion.cpp/build/bin/sd-server",
+            &["sd-server", "-m", "model.safetensors"],
+            "stable-diffusion-cpp",
+            Category::Ai,
+        ),
+        (
+            "/srv/InvokeAI/.venv/bin/invokeai-web",
+            &["invokeai-web", "--port", "9090"],
+            "invokeai",
+            Category::Ai,
+        ),
+        (
             "/usr/bin/ffmpeg",
             &["ffmpeg", "-i", "a.mkv"],
             "ffmpeg",
@@ -1859,7 +1947,7 @@ mod tests {
     fn every_pattern_is_lowercase() {
         fn lowercase(test: &Test) -> bool {
             match test {
-                Test::Exe(p) | Test::Comm(p) | Test::Arg(p) | Test::Path(p) => {
+                Test::Exe(p) | Test::Comm(p) | Test::Arg(p) | Test::Path(p) | Test::Cwd(p) => {
                     *p == p.to_ascii_lowercase()
                 }
                 Test::All(inner) => inner.iter().all(lowercase),
@@ -1907,6 +1995,85 @@ mod tests {
         let chromium_stems: usize = CHROMIUM_APPS.iter().map(|app| app.stems.len()).sum();
         let total = rule_patterns + BROWSERS.len() + chromium_stems + WINDOWS_MARKERS.len();
         assert!(total >= 90, "only {total} patterns");
+    }
+
+    #[test]
+    fn a_server_named_only_by_its_folder_is_still_recognised() {
+        let mut comfy = plain(
+            "/usr/bin/python3.12",
+            &[
+                "python3.12",
+                "main.py",
+                "--listen",
+                "127.0.0.1",
+                "--port",
+                "8190",
+            ],
+        );
+        assert!(
+            identify(&comfy).is_none(),
+            "a bare main.py must not be guessed from nothing"
+        );
+        comfy.cwd = Some(PathBuf::from("/home/u/Dev/comfyui"));
+        assert_eq!(key_of(&comfy), "comfyui");
+        comfy.cwd = Some(PathBuf::from("/home/u/Dev/other"));
+        assert!(identify(&comfy).is_none());
+    }
+
+    #[test]
+    fn servers_started_from_their_own_folder_are_recognised() {
+        let cases: &[(&str, &[&str], &str, &str)] = &[
+            (
+                "/usr/bin/python3",
+                &["python3", "launch.py"],
+                "/home/u/stable-diffusion-webui",
+                "stable-diffusion-webui",
+            ),
+            (
+                "/usr/bin/bash",
+                &["bash", "webui.sh", "--xformers"],
+                "/home/u/stable-diffusion-webui-forge",
+                "stable-diffusion-webui",
+            ),
+            (
+                "/usr/bin/python3",
+                &["python3", "launch.py"],
+                "/home/u/Fooocus",
+                "fooocus",
+            ),
+            (
+                "/usr/bin/python3",
+                &["python3", "server.py"],
+                "/home/u/text-generation-webui",
+                "text-generation-webui",
+            ),
+            (
+                "/usr/bin/python3",
+                &["python3", "main.py"],
+                "/home/u/TabbyAPI",
+                "tabbyapi",
+            ),
+            (
+                "/usr/bin/python3",
+                &["python3", "main.py"],
+                "/home/u/SwarmUI",
+                "swarmui",
+            ),
+            (
+                "/usr/bin/python3",
+                &["python3", "launch.py"],
+                "/home/u/SD.Next",
+                "sd.next",
+            ),
+        ];
+        for &(exe, args, cwd, key) in cases {
+            let mut meta = plain(exe, args);
+            meta.cwd = Some(PathBuf::from(cwd));
+            assert_eq!(key_of(&meta), key, "for {cwd}");
+        }
+        let mut unrelated = plain("/usr/bin/python3", &["python3", "main.py"]);
+        unrelated.cwd = Some(PathBuf::from("/home/u/Dev/scratch"));
+        assert!(identify(&unrelated).is_none());
     }
 
     #[test]

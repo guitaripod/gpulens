@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::ai::{AiHandle, ClassifyRequest, Job, scrub_command_line, scrub_path};
+use crate::ai::{AiHandle, ClassifyRequest, Job};
 use crate::classify::Identifier;
 use crate::event::Event;
 use crate::gpu::{BackendError, GpuBackend};
@@ -67,7 +67,7 @@ impl Sampler {
     /// Unknown programs are described by the language model. A program is asked about again once `ASK_AGAIN_AFTER` has passed, so a job the worker dropped is not lost for good.
     fn ask_ai_about(&mut self, meta: &ProcMeta, source: IdentitySource, now: Instant) {
         let Some(ai) = self.ai.as_ref() else { return };
-        if source != IdentitySource::Fallback || !meta.accessible {
+        if source != IdentitySource::Fallback || !meta.accessible || !meta.identifiable() {
             return;
         }
         let signature = meta.signature();
@@ -81,21 +81,7 @@ impl Sampler {
         {
             return;
         }
-        let submitted = ai.submit(Job::Classify(ClassifyRequest {
-            signature: signature.clone(),
-            executable: scrub_path(
-                &meta
-                    .exe
-                    .as_ref()
-                    .map_or_else(|| meta.comm.clone(), |p| p.display().to_string()),
-            ),
-            command_line: scrub_command_line(&meta.cmdline),
-            container: meta
-                .container
-                .as_ref()
-                .map(|c| c.runtime.label().to_string()),
-            unit: meta.unit.clone(),
-        }));
+        let submitted = ai.submit(Job::Classify(ClassifyRequest::for_proc(meta)));
         if submitted {
             self.asked.insert(signature, now);
         }
@@ -219,7 +205,7 @@ mod tests {
     }
 
     struct UnknownDaemon {
-        pid: Pid,
+        meta: ProcMeta,
     }
 
     impl GpuBackend for UnknownDaemon {
@@ -231,7 +217,7 @@ mod tests {
             Ok(RawSample {
                 devices: Vec::new(),
                 processes: vec![GpuProcess {
-                    pid: self.pid,
+                    pid: self.meta.pid,
                     device: 0,
                     kind: ContextKind::Compute,
                     mem_bytes: Some(1 << 20),
@@ -240,21 +226,33 @@ mod tests {
             })
         }
 
-        fn process_meta(&mut self, pid: Pid) -> Option<ProcMeta> {
-            Some(ProcMeta {
-                pid,
+        fn process_meta(&mut self, _pid: Pid) -> Option<ProcMeta> {
+            Some(self.meta.clone())
+        }
+    }
+
+    fn daemon(comm: &str, exe: &str, args: &[&str], cwd: Option<&str>) -> UnknownDaemon {
+        UnknownDaemon {
+            meta: ProcMeta {
+                pid: 4242,
                 accessible: true,
-                comm: "zq-daemon".into(),
-                exe: Some(PathBuf::from("/opt/acme/zq-daemon")),
-                cmdline: vec!["zq-daemon".into(), "--serve".into()],
+                comm: comm.into(),
+                exe: Some(PathBuf::from(exe)),
+                cwd: cwd.map(PathBuf::from),
+                cmdline: args.iter().map(|arg| arg.to_string()).collect(),
                 ..ProcMeta::default()
-            })
+            },
         }
     }
 
     fn unknown_sampler(handle: AiHandle) -> Sampler {
         Sampler::new(
-            Box::new(UnknownDaemon { pid: 4242 }),
+            Box::new(daemon(
+                "zq-daemon",
+                "/opt/acme/zq-daemon",
+                &["zq-daemon", "--serve"],
+                None,
+            )),
             Identifier::without_catalog(),
             Some(handle),
         )
@@ -265,7 +263,10 @@ mod tests {
             signature: "filler".into(),
             executable: String::new(),
             command_line: String::new(),
+            directory: None,
+            launcher: None,
             container: None,
+            container_id: None,
             unit: None,
         })
     }
@@ -277,6 +278,23 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_program_with_no_identifiable_script_is_never_sent_to_the_model() {
+        let (handle, jobs) = crate::ai::test_handle();
+        let mut sampler = Sampler::new(
+            Box::new(daemon(
+                "python3.12",
+                "/usr/bin/python3.12",
+                &["python3.12", "main.py", "--port", "8190"],
+                None,
+            )),
+            Identifier::without_catalog(),
+            Some(handle),
+        );
+        sampler.poll_at(Instant::now()).unwrap();
+        assert!(classify_requests(&jobs).is_empty());
     }
 
     #[test]

@@ -66,11 +66,18 @@ impl Identifier {
         if !meta.accessible || meta.exe_name().is_empty() {
             return hidden(meta);
         }
-        let known = self
-            .catalog
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .lookup(&meta.signature());
+        let signature = meta.signature();
+        let known = {
+            let catalog = self
+                .catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if meta.identifiable() {
+                catalog.lookup(&signature)
+            } else {
+                catalog.lookup_user(&signature)
+            }
+        };
         if let Some(identity) = known
             .as_ref()
             .filter(|i| i.source == IdentitySource::Catalog)
@@ -268,5 +275,97 @@ mod tests {
         let ruled = identifier.identify(&meta("llama-server", &["llama-server"]));
         assert_eq!(ruled.source, IdentitySource::Builtin);
         assert_ne!(ruled.name, "Wrong");
+    }
+
+    fn comfy_meta(cwd: Option<&str>) -> ProcMeta {
+        ProcMeta {
+            cwd: cwd.map(PathBuf::from),
+            ..meta(
+                "python3.12",
+                &[
+                    "python3.12",
+                    "main.py",
+                    "--listen",
+                    "127.0.0.1",
+                    "--port",
+                    "8190",
+                ],
+            )
+        }
+    }
+
+    #[test]
+    fn a_wrong_answer_for_a_bare_main_py_cannot_rename_comfyui() {
+        let catalog = Arc::new(Mutex::new(Catalog::empty()));
+        catalog.lock().unwrap().record_learned(
+            "python3.12 main.py",
+            "omp-bridge",
+            Category::Dev,
+            "A Python script running a local server.",
+            "m",
+        );
+        let identifier = Identifier {
+            steam: steam::SteamLibrary::with_roots(Vec::new()),
+            catalog,
+            served: ServedModels::default(),
+        };
+        let identity = identifier.identify(&comfy_meta(Some("/home/marcus/Dev/comfyui")));
+        assert_eq!(identity.name, "ComfyUI");
+        assert_eq!(identity.source, IdentitySource::Builtin);
+    }
+
+    #[test]
+    fn a_program_whose_own_folder_is_unknown_never_wears_a_learned_name() {
+        let catalog = Arc::new(Mutex::new(Catalog::empty()));
+        catalog.lock().unwrap().record_learned(
+            "python3.12 main.py",
+            "omp-bridge",
+            Category::Dev,
+            "A Python script running a local server.",
+            "m",
+        );
+        let identifier = Identifier {
+            steam: steam::SteamLibrary::with_roots(Vec::new()),
+            catalog,
+            served: ServedModels::default(),
+        };
+        let identity = identifier.identify(&comfy_meta(None));
+        assert_eq!(identity.source, IdentitySource::Fallback);
+        assert_eq!(identity.name, "python3.12");
+    }
+
+    #[test]
+    fn a_bare_main_py_in_a_comfyui_folder_is_named_from_the_process_table() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("3716713");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("stat"),
+            "3716713 (python3.12) S 4053275 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 999 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("comm"), "python3.12\n").unwrap();
+        std::fs::write(
+            dir.join("cmdline"),
+            b"python3.12\x00main.py\x00--listen\x00127.0.0.1\x00--port\x008190\x00",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("status"),
+            "Name:\tpython3.12\nUid:\t1000\t1000\t1000\t1000\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/home/marcus/Dev/comfyui", dir.join("cwd")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/python3.12", dir.join("exe")).unwrap();
+
+        let mut reader = crate::procinfo::ProcReader::with_root(root.path());
+        let meta = reader.read(3716713);
+        assert_eq!(
+            meta.signature(),
+            "python3.12 /home/marcus/Dev/comfyui/main.py"
+        );
+        let identity = Identifier::without_catalog().identify(&meta);
+        assert_eq!(identity.name, "ComfyUI");
+        assert_eq!(identity.source, IdentitySource::Builtin);
     }
 }

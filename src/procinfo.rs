@@ -94,6 +94,7 @@ impl ProcReader {
             accessible: true,
             comm: read_comm(pid_dir, &stat.content),
             exe: read_exe(pid_dir),
+            cwd: read_cwd(pid_dir),
             cmdline: read_cmdline(pid_dir),
             launcher_cmdlines: self.launcher_cmdlines(stat.ppid),
             uid,
@@ -198,6 +199,13 @@ fn comm_from_stat(stat: &str) -> Option<String> {
 
 fn read_exe(pid_dir: &Path) -> Option<PathBuf> {
     fs::read_link(pid_dir.join("exe"))
+        .ok()
+        .map(strip_deleted_suffix)
+}
+
+/// The process's working directory, which names a program launched as a bare `main.py`. Unreadable for other users' processes and inside containers, like every other `/proc` link.
+fn read_cwd(pid_dir: &Path) -> Option<PathBuf> {
+    fs::read_link(pid_dir.join("cwd"))
         .ok()
         .map(strip_deleted_suffix)
 }
@@ -385,6 +393,7 @@ mod tests {
         cmdline: Vec<u8>,
         cgroup: String,
         environ: Vec<u8>,
+        cwd: Option<PathBuf>,
     }
 
     impl FakeProc {
@@ -398,7 +407,13 @@ mod tests {
                 cmdline: format!("{comm}\0--flag\0").into_bytes(),
                 cgroup: "0::/\n".to_string(),
                 environ: Vec::new(),
+                cwd: None,
             }
+        }
+
+        fn in_dir(mut self, cwd: &str) -> Self {
+            self.cwd = Some(PathBuf::from(cwd));
+            self
         }
 
         fn write(&self, root: &Path) {
@@ -413,6 +428,9 @@ mod tests {
             fs::write(dir.join("cmdline"), &self.cmdline).unwrap();
             fs::write(dir.join("cgroup"), &self.cgroup).unwrap();
             fs::write(dir.join("environ"), &self.environ).unwrap();
+            if let Some(cwd) = &self.cwd {
+                symlink(cwd, dir.join("cwd")).unwrap();
+            }
             let status = format!(
                 "Name:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\n",
                 self.comm,
@@ -470,10 +488,43 @@ mod tests {
         assert_eq!(meta.ppid, Some(1));
         assert_eq!(meta.start_ticks, Some(1042));
         assert_eq!(meta.exe, None);
+        assert_eq!(meta.cwd, None);
         assert_eq!(meta.container, None);
         assert_eq!(meta.unit, None);
         assert!(meta.env_hints.is_empty());
         assert!(meta.launcher_cmdlines.is_empty());
+    }
+
+    #[test]
+    fn read_keeps_the_working_directory_and_strips_the_deleted_marker() {
+        let root = tempfile::tempdir().unwrap();
+        FakeProc::new(71, "python3.12")
+            .in_dir("/home/u/Dev/comfyui")
+            .write(root.path());
+        FakeProc::new(72, "python3.12").write(root.path());
+        symlink("/home/u/Dev/old (deleted)", root.path().join("72/cwd")).unwrap();
+        let mut reader = ProcReader::with_root(root.path());
+        assert_eq!(
+            reader.read(71).cwd,
+            Some(PathBuf::from("/home/u/Dev/comfyui"))
+        );
+        assert_eq!(reader.read(72).cwd, Some(PathBuf::from("/home/u/Dev/old")));
+    }
+
+    #[test]
+    fn two_processes_in_different_directories_get_different_signatures() {
+        let root = tempfile::tempdir().unwrap();
+        for (pid, dir) in [(81, "/srv/comfyui"), (82, "/srv/tabbyapi")] {
+            let mut proc = FakeProc::new(pid, "python3.12").in_dir(dir);
+            proc.cmdline = b"python3.12\x00main.py\x00--port\x008190\x00".to_vec();
+            proc.write(root.path());
+        }
+        let mut reader = ProcReader::with_root(root.path());
+        assert_ne!(reader.read(81).signature(), reader.read(82).signature());
+        assert_eq!(
+            reader.read(81).signature(),
+            "python3.12 /srv/comfyui/main.py"
+        );
     }
 
     #[test]
